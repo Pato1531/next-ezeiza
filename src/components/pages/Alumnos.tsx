@@ -167,6 +167,8 @@ export default function Alumnos() {
   const [filtroMotivo, setFiltroMotivo] = useState<string>('todos')
   const [filtroRangoEdad, setFiltroRangoEdad] = useState<string>('todos')
   const [edadesPorAlumno, setEdadesPorAlumno] = useState<Record<string, number | null>>({})
+  // Datos para los indicadores de decisión (alumnos, cursos, profesoras, totales de bajas)
+  const [indicadoresDatos, setIndicadoresDatos] = useState<any>(null)
   // Reactivación de alumno dado de baja
   const [bajaAReactivar, setBajaAReactivar] = useState<any>(null) // fila de bajas_alumnos seleccionada, o null si el modal está cerrado
   const [cursoReactivar, setCursoReactivar] = useState('')
@@ -333,7 +335,12 @@ export default function Alumnos() {
     // definitivamente de la tabla alumnos, se usa el nombre del curso como fallback.
     const alumnoIds = [...new Set((data || []).map((b: any) => b.alumno_id).filter(Boolean))]
     if (alumnoIds.length > 0) {
-      const { data: alumnosData } = await sb.from('alumnos').select('id, edad, fecha_nacimiento').in('id', alumnoIds)
+      const [{ data: alumnosData }, { data: cursosData }, { data: cursosAlumnosData }, { data: profData }] = await Promise.all([
+        sb.from('alumnos').select('id, edad, fecha_nacimiento, fecha_alta, activo'),
+        sb.from('cursos').select('id, nombre, profesora_id'),
+        sb.from('cursos_alumnos').select('alumno_id, curso_id'),
+        sb.from('profesoras').select('id, nombre, apellido'),
+      ])
       const mapa: Record<string, number | null> = {}
       ;(alumnosData || []).forEach((a: any) => {
         let edad: number | null = a.edad || null
@@ -347,6 +354,14 @@ export default function Alumnos() {
         mapa[a.id] = edad
       })
       setEdadesPorAlumno(mapa)
+      setIndicadoresDatos({
+        alumnos: alumnosData || [],
+        cursos: cursosData || [],
+        cursosAlumnos: cursosAlumnosData || [],
+        profesoras: profData || [],
+        bajasTotales: (data || []).length,
+        reactivadas: (data || []).filter((b: any) => b.reactivado).length,
+      })
     } else {
       setEdadesPorAlumno({})
     }
@@ -550,6 +565,7 @@ export default function Alumnos() {
       showToast(`✓ ${bajaAReactivar.alumno_nombre} ${bajaAReactivar.alumno_apellido} reactivado`)
       // Sacarlo de la lista local de bajas — ya no debe contar en los reportes
       setBajas(prev => prev.filter(b => b.id !== bajaAReactivar.id))
+      setIndicadoresDatos((prev: any) => prev ? { ...prev, reactivadas: prev.reactivadas + 1 } : prev)
       setBajaAReactivar(null)
       await recargar()
     } catch (e: any) {
@@ -1068,15 +1084,26 @@ export default function Alumnos() {
     // (calculada a partir de fecha_nacimiento/edad cargada en su ficha); si no
     // hay edad disponible (ej. el alumno fue eliminado de la base), infiere el
     // rango a partir del nombre del curso en el que estaba anotado.
+    // Edad de cada baja: prioriza edad_al_baja (fija, guardada al dar de baja).
+    // Si la baja es anterior a esa columna, usa la edad actual del alumno y la marca con *.
+    const edadDeBaja = (b: any): { edad: number | null, esActual: boolean } => {
+      if (b.edad_al_baja != null && b.edad_al_baja > 0) return { edad: b.edad_al_baja, esActual: false }
+      const actual = b.alumno_id != null ? edadesPorAlumno[b.alumno_id] : null
+      if (actual != null && actual > 0) return { edad: actual, esActual: true }
+      return { edad: null, esActual: false }
+    }
+    const textoEdad = (b: any): string => {
+      const { edad, esActual } = edadDeBaja(b)
+      return edad != null ? `${edad} años${esActual ? '*' : ''}` : 'Sin edad'
+    }
     // Clasifica una baja por rango etario. Prioridad:
     // 1) edad_al_baja — la edad fija guardada en el momento de la baja (no cambia con el tiempo).
     // 2) edadesPorAlumno — edad actual del alumno, solo como fallback para bajas
     //    registradas ANTES de que existiera la columna edad_al_baja.
     // 3) nombre del curso — último recurso si no hay ningún dato de edad.
     const categorizarRangoEdad = (b: any): typeof RANGOS_EDAD[number] => {
-      const edadFija = b.edad_al_baja != null ? b.edad_al_baja : null
-      const edad = edadFija != null ? edadFija : (b.alumno_id != null ? edadesPorAlumno[b.alumno_id] : null)
-      if (edad != null && edad > 0) {
+      const { edad } = edadDeBaja(b)
+      if (edad != null) {
         if (edad <= 8) return 'Children'
         if (edad <= 11) return 'Juniors'
         if (edad <= 16) return 'Teens'
@@ -1125,7 +1152,143 @@ export default function Alumnos() {
     // Total rápido: cantidad y cuota mensual total perdida en el período filtrado
     const cuotaMensualPerdida = bajasFiltradas.reduce((s, b) => s + (b.cuota_mensual || 0), 0)
 
+    // Estadística de edades sobre las bajas filtradas (solo las que tienen edad)
+    const edadesFiltradas: number[] = bajasFiltradas.map(b => edadDeBaja(b).edad).filter((e): e is number => e != null)
+    const sinEdadCount = bajasFiltradas.length - edadesFiltradas.length
+    const sumaEdades = edadesFiltradas.reduce((s, e) => s + e, 0)
+    const edadPromedio = edadesFiltradas.length ? sumaEdades / edadesFiltradas.length : null
+    const edadesOrdenadas = [...edadesFiltradas].sort((a, b) => a - b)
+    const edadMediana = edadesOrdenadas.length
+      ? (edadesOrdenadas.length % 2
+          ? edadesOrdenadas[(edadesOrdenadas.length - 1) / 2]
+          : (edadesOrdenadas[edadesOrdenadas.length / 2 - 1] + edadesOrdenadas[edadesOrdenadas.length / 2]) / 2)
+      : null
+    const edadMin = edadesOrdenadas.length ? edadesOrdenadas[0] : null
+    const edadMax = edadesOrdenadas.length ? edadesOrdenadas[edadesOrdenadas.length - 1] : null
+    const fmtNum = (n: number) => n.toLocaleString('es-AR', { maximumFractionDigits: 1 })
+    const BANDAS_EDAD = [
+      { label: 'Hasta 8',  min: 0,  max: 8 },
+      { label: '9 a 11',   min: 9,  max: 11 },
+      { label: '12 a 16',  min: 12, max: 16 },
+      { label: '17 a 25',  min: 17, max: 25 },
+      { label: '26 a 35',  min: 26, max: 35 },
+      { label: '36 a 45',  min: 36, max: 45 },
+      { label: '46 o más', min: 46, max: 200 },
+    ]
+    const bandasConCant = BANDAS_EDAD.map(bd => ({ ...bd, cant: edadesFiltradas.filter(e => e >= bd.min && e <= bd.max).length }))
+    // Edades agrupadas por rango, para el promedio de cada rango
+    const edadesPorRango: Record<string, number[]> = {}
+    bajasFiltradas.forEach(b => {
+      const { edad } = edadDeBaja(b)
+      if (edad == null) return
+      const r = categorizarRangoEdad(b)
+      if (!edadesPorRango[r]) edadesPorRango[r] = []
+      edadesPorRango[r].push(edad)
+    })
+    const promedioDeRango = (r: string): number | null => {
+      const lista = edadesPorRango[r]
+      return lista && lista.length ? lista.reduce((s, e) => s + e, 0) / lista.length : null
+    }
+    const hayEdadActual = bajasFiltradas.some(b => edadDeBaja(b).esActual)
+
     const motivosUnicos = [...new Set(bajas.map(b => b.motivo).filter(Boolean))] as string[]
+
+    // ── Indicadores para decidir (solo director y secretaria) ──
+    const verIndicadores = (usuario?.rol === 'director' || usuario?.rol === 'secretaria') && !!indicadoresDatos && bajasFiltradas.length > 0
+    const ind: any = indicadoresDatos || { alumnos: [], cursos: [], cursosAlumnos: [], profesoras: [], bajasTotales: 0, reactivadas: 0 }
+    const alumnoPorId = new Map<string, any>(ind.alumnos.map((a: any) => [a.id, a]))
+    const activosIds = new Set<string>(todosAlumnos.map((a: any) => a.id))
+    const anioRef = filtroAnio !== 'todos' ? parseInt(filtroAnio) : new Date().getFullYear()
+    const fechaBajaDe = (b: any) => new Date(b.fecha_baja + 'T12:00:00')
+    const MOTIVOS_EVITABLES = ['Inasistencias reiteradas', 'No responde los mensajes/Inasistencias reiteradas', 'Problemas de horario', 'Razones económicas', 'Problemas con sus tiempos y no hay respuesta de los mjes enviados']
+    const IND_CARD = {background:'var(--white)',border:'1.5px solid var(--border)',borderRadius:'12px',padding:'14px'} as const
+    const IND_TITULO = {fontSize:'11px',fontWeight:700,color:'var(--text3)',textTransform:'uppercase',letterSpacing:'.04em',marginBottom:'8px'} as const
+    const IND_NOTA = {fontSize:'10.5px',color:'var(--text3)',marginBottom:'8px',lineHeight:1.4} as const
+    const IND_FILA = {display:'flex',justifyContent:'space-between',gap:'8px',fontSize:'11.5px',padding:'4px 0',borderBottom:'1px solid var(--border)'} as const
+
+    // 1) Tasa de baja mensual (aprox.) del año: bajas del mes ÷ alumnos activos al inicio del mes.
+    //    Usa todas las bajas del año (sin filtros de motivo ni edad).
+    const hoyRef = new Date()
+    const tasaMensual = MESES_NOMBRES.map((nombre, i) => {
+      const inicio = new Date(anioRef, i, 1)
+      const contarEnMes = (anio: number) => bajas.filter(b => {
+        if (!b.fecha_baja) return false
+        const d = fechaBajaDe(b)
+        return d.getFullYear() === anio && d.getMonth() === i
+      }).length
+      const bajasAct = contarEnMes(anioRef)
+      const bajasAnt = contarEnMes(anioRef - 1)
+      // Activos al inicio del mes = activos hoy + bajas desde ese día − altas desde ese día
+      const bajasDesde = bajas.filter(b => b.fecha_baja && fechaBajaDe(b) >= inicio).length
+      const altasDesde = ind.alumnos.filter((a: any) => a.fecha_alta && new Date(a.fecha_alta + 'T12:00:00') >= inicio).length
+      const base = todosAlumnos.length + bajasDesde - altasDesde
+      const futuro = inicio > hoyRef
+      return { nombre, bajasAct, bajasAnt, base, tasa: base > 0 ? bajasAct / base : null, futuro }
+    })
+    const tasasValidas = tasaMensual.filter(t => !t.futuro && t.tasa != null).map(t => t.tasa as number)
+    const tasaPromedio = tasasValidas.length ? tasasValidas.reduce((s, t) => s + t, 0) / tasasValidas.length : null
+
+    // 2) Bajas por curso y por profesora, normalizadas: bajas ÷ (bajas + alumnos activos del curso)
+    const cursoInfo = (nombre: string) => ind.cursos.find((c: any) => c.nombre === nombre)
+    const nombreProfesora = (id: string | null) => {
+      const p = ind.profesoras.find((x: any) => x.id === id)
+      return p ? `${p.nombre} ${p.apellido}` : '—'
+    }
+    const agrupCursos: Record<string, { bajas: number; activos: number; profesora: string }> = {}
+    bajasFiltradas.forEach(b => {
+      const k = b.curso_nombre || '—'
+      if (!agrupCursos[k]) {
+        const c = cursoInfo(k)
+        const activos = c ? ind.cursosAlumnos.filter((ca: any) => ca.curso_id === c.id && activosIds.has(ca.alumno_id)).length : 0
+        agrupCursos[k] = { bajas: 0, activos, profesora: nombreProfesora(c?.profesora_id ?? null) }
+      }
+      agrupCursos[k].bajas++
+    })
+    const cursosRanking = Object.entries(agrupCursos)
+      .map(([curso, v]) => ({ curso, ...v, tasa: v.bajas / (v.bajas + v.activos) }))
+      .sort((a, b) => b.bajas - a.bajas || b.tasa - a.tasa)
+      .slice(0, 8)
+    const agrupProf: Record<string, { bajas: number; activos: number }> = {}
+    Object.values(agrupCursos).forEach(v => {
+      if (!agrupProf[v.profesora]) agrupProf[v.profesora] = { bajas: 0, activos: 0 }
+      agrupProf[v.profesora].bajas += v.bajas
+      agrupProf[v.profesora].activos += v.activos
+    })
+    const profRanking = Object.entries(agrupProf)
+      .map(([nombre, v]) => ({ nombre, ...v, tasa: v.bajas / (v.bajas + v.activos) }))
+      .sort((a, b) => b.bajas - a.bajas || b.tasa - a.tasa)
+
+    // 3) Permanencia (meses entre alta y baja) y valor de vida perdido por baja
+    const permanencias = bajasFiltradas.map(b => {
+      const al = alumnoPorId.get(b.alumno_id)
+      if (!al?.fecha_alta || !b.fecha_baja) return null
+      const meses = (fechaBajaDe(b).getTime() - new Date(al.fecha_alta + 'T12:00:00').getTime()) / (1000 * 60 * 60 * 24 * 30.44)
+      return meses >= 0 ? { meses, cuota: b.cuota_mensual || 0 } : null
+    }).filter((x): x is { meses: number; cuota: number } => x !== null)
+    const mesesOrd = permanencias.map(x => x.meses).sort((a, b) => a - b)
+    const permPromedio = mesesOrd.length ? mesesOrd.reduce((s, x) => s + x, 0) / mesesOrd.length : null
+    const permMediana = mesesOrd.length
+      ? (mesesOrd.length % 2 ? mesesOrd[(mesesOrd.length - 1) / 2] : (mesesOrd[mesesOrd.length / 2 - 1] + mesesOrd[mesesOrd.length / 2]) / 2)
+      : null
+    const bajasTempranas = mesesOrd.filter(x => x < 3).length
+    const conCuota = permanencias.filter(x => x.cuota > 0)
+    const valorVidaProm = conCuota.length ? conCuota.reduce((s, x) => s + x.cuota * x.meses, 0) / conCuota.length : null
+
+    // 4) Motivos potencialmente recuperables
+    const evitables = bajasFiltradas.filter(b => MOTIVOS_EVITABLES.includes(b.motivo)).length
+    const pctEvitables = bajasFiltradas.length ? Math.round((evitables / bajasFiltradas.length) * 100) : 0
+
+    // 5) Edad × motivo: motivo más frecuente por rango de edad
+    const edadMotivo = RANGOS_EDAD.map(r => {
+      const sub = bajasFiltradas.filter(b => categorizarRangoEdad(b) === r)
+      const cont: Record<string, number> = {}
+      sub.forEach(b => { const m = b.motivo || 'Sin motivo'; cont[m] = (cont[m] || 0) + 1 })
+      const top = Object.entries(cont).sort((a, b) => b[1] - a[1])[0]
+      return { rango: r, total: sub.length, topMotivo: top ? top[0] : '—', topCant: top ? top[1] : 0 }
+    }).filter(x => x.total > 0)
+
+    // 6) Recuperación: bajas que luego se reactivaron (histórico completo)
+    const pctReactivadas = ind.bajasTotales > 0 ? Math.round((ind.reactivadas / ind.bajasTotales) * 100) : null
 
     const exportarPDF = () => {
       const win = window.open('','_blank')
@@ -1146,14 +1309,13 @@ export default function Alumnos() {
           <div class="fecha">Generado: ${new Date().toLocaleDateString('es-AR',{day:'numeric',month:'long',year:'numeric'})}</div>
         </div>
         <h1>${titulo}</h1>
-        <div class="sub">${bajasFiltradas.length} baja${bajasFiltradas.length!==1?'s':''} registrada${bajasFiltradas.length!==1?'s':''}${!ocultarMontos?` · $${cuotaMensualPerdida.toLocaleString('es-AR')} de cuota mensual perdida`:''}</div>
+        <div class="sub">${bajasFiltradas.length} baja${bajasFiltradas.length!==1?'s':''} registrada${bajasFiltradas.length!==1?'s':''}${!ocultarMontos?` · $${cuotaMensualPerdida.toLocaleString('es-AR')} de cuota mensual perdida`:''}${edadPromedio!=null&&edadMediana!=null?` · Edad promedio ${fmtNum(edadPromedio)} años · mediana ${fmtNum(edadMediana)} años`:''}</div>
         <table>
-          <tr><th>Fecha</th><th>Alumno</th><th>Curso</th><th>Nivel</th><th>Edad</th>${!ocultarMontos?'<th>Cuota</th>':''}<th>Motivo</th></tr>
+          <tr><th>Fecha</th><th>Alumno</th><th>Curso</th><th>Rango</th>${!ocultarMontos?'<th>Cuota</th>':''}<th>Motivo</th></tr>
           ${bajasFiltradas.map(b=>`<tr>
             <td>${b.fecha_baja?b.fecha_baja.split('-').reverse().join('/'):'—'}</td>
-            <td>${b.alumno_nombre} ${b.alumno_apellido}</td>
+            <td>${b.alumno_nombre} ${b.alumno_apellido} <span style="color:#9b8eaa">· ${textoEdad(b)}</span></td>
             <td>${b.curso_nombre||'—'}</td>
-            <td>${b.nivel||'—'}</td>
             <td>${categorizarRangoEdad(b)}</td>
             ${!ocultarMontos?`<td>$${b.cuota_mensual?.toLocaleString('es-AR')||'—'}</td>`:''}
             <td>${b.motivo||'—'}</td>
@@ -1286,11 +1448,49 @@ export default function Alumnos() {
                   return (
                     <div key={rango}>
                       <div style={{display:'flex',justifyContent:'space-between',marginBottom:'2px'}}>
-                        <span style={{fontSize:'11px',color:rc.color,fontWeight:600}}>{rango}</span>
+                        <span style={{fontSize:'11px',color:rc.color,fontWeight:600}}>{rango}{promedioDeRango(rango) != null ? ` · prom. ${fmtNum(promedioDeRango(rango) as number)} años` : ''}</span>
                         <span style={{fontSize:'11px',color:'var(--text3)',fontWeight:700}}>{cant} ({pct}%)</span>
                       </div>
                       <div style={{height:'4px',borderRadius:'4px',background:'var(--border)',overflow:'hidden'}}>
                         <div style={{width:`${pct}%`,height:'100%',background:rc.color,borderRadius:'4px'}} />
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+            {/* Estadística de edades */}
+            <div style={{background:'var(--white)',border:'1.5px solid var(--border)',borderRadius:'12px',padding:'14px'}}>
+              <div style={{fontSize:'11px',fontWeight:700,color:'var(--text3)',textTransform:'uppercase',letterSpacing:'.04em',marginBottom:'10px'}}>Estadística de edades</div>
+              <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:'8px 12px',marginBottom:'12px'}}>
+                <div>
+                  <div style={{fontSize:'18px',fontWeight:800,color:'var(--text)'}}>{edadPromedio != null ? fmtNum(edadPromedio) : '—'}</div>
+                  <div style={{fontSize:'10.5px',color:'var(--text3)',fontWeight:600}}>Promedio (años)</div>
+                </div>
+                <div>
+                  <div style={{fontSize:'18px',fontWeight:800,color:'var(--text)'}}>{edadMediana != null ? fmtNum(edadMediana) : '—'}</div>
+                  <div style={{fontSize:'10.5px',color:'var(--text3)',fontWeight:600}}>Mediana (años)</div>
+                </div>
+                <div>
+                  <div style={{fontSize:'15px',fontWeight:700,color:'var(--text)'}}>{edadMin != null && edadMax != null ? `${edadMin} – ${edadMax}` : '—'}</div>
+                  <div style={{fontSize:'10.5px',color:'var(--text3)',fontWeight:600}}>Edad mínima – máxima</div>
+                </div>
+                <div>
+                  <div style={{fontSize:'15px',fontWeight:700,color:'var(--text)'}}>{sinEdadCount}</div>
+                  <div style={{fontSize:'10.5px',color:'var(--text3)',fontWeight:600}}>Sin edad registrada</div>
+                </div>
+              </div>
+              <div style={{display:'flex',flexDirection:'column',gap:'6px'}}>
+                {bandasConCant.map(bd => {
+                  const pct = edadesFiltradas.length ? Math.round((bd.cant / edadesFiltradas.length) * 100) : 0
+                  return (
+                    <div key={bd.label}>
+                      <div style={{display:'flex',justifyContent:'space-between',marginBottom:'2px'}}>
+                        <span style={{fontSize:'11px',color:'var(--text2)',fontWeight:600}}>{bd.label} años</span>
+                        <span style={{fontSize:'11px',color:'var(--text3)',fontWeight:700}}>{bd.cant} ({pct}%)</span>
+                      </div>
+                      <div style={{height:'4px',borderRadius:'4px',background:'var(--border)',overflow:'hidden'}}>
+                        <div style={{width:`${pct}%`,height:'100%',background:'var(--v)',borderRadius:'4px',opacity:.6}} />
                       </div>
                     </div>
                   )
@@ -1308,6 +1508,111 @@ export default function Alumnos() {
             <div style={{fontSize:'36px',marginBottom:'10px'}}>📋</div>
             <div style={{fontSize:'15px',fontWeight:600,color:'var(--text2)',marginBottom:'4px'}}>Sin bajas para este filtro</div>
             <div style={{fontSize:'13px'}}>Probá cambiando el período o el motivo.</div>
+          </div>
+        )}
+
+        {/* Indicadores para decidir */}
+        {verIndicadores && (
+          <div style={{marginBottom:'16px'}}>
+            <div style={{fontSize:'12px',fontWeight:700,color:'var(--text2)',marginBottom:'8px'}}>Indicadores para decidir</div>
+            <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit, minmax(300px, 1fr))',gap:'10px'}}>
+
+              {/* Tasa de baja mensual */}
+              <div style={IND_CARD}>
+                <div style={IND_TITULO}>Tasa de baja mensual · {anioRef}</div>
+                <div style={IND_NOTA}>Bajas del mes ÷ alumnos activos al inicio del mes (estimado). Incluye todos los motivos.</div>
+                {tasaMensual.filter(t => !t.futuro).map(t => (
+                  <div key={t.nombre} style={IND_FILA}>
+                    <span style={{color:'var(--text2)',fontWeight:600}}>{t.nombre}</span>
+                    <span style={{color:'var(--text3)'}}>
+                      {t.bajasAct} <span style={{fontSize:'10.5px'}}>({anioRef - 1}: {t.bajasAnt})</span> · <strong style={{color:'var(--text)'}}>{t.tasa != null ? `${fmtNum(t.tasa * 100)}%` : '—'}</strong>
+                    </span>
+                  </div>
+                ))}
+                {tasaPromedio != null && (
+                  <div style={{fontSize:'12px',fontWeight:700,color:'var(--text)',marginTop:'8px'}}>Promedio mensual: {fmtNum(tasaPromedio * 100)}%</div>
+                )}
+              </div>
+
+              {/* Bajas por curso */}
+              <div style={IND_CARD}>
+                <div style={IND_TITULO}>Bajas por curso</div>
+                <div style={IND_NOTA}>Tasa = bajas ÷ (bajas + alumnos activos del curso). Top 8 por cantidad.</div>
+                {cursosRanking.map(c => (
+                  <div key={c.curso} style={IND_FILA}>
+                    <span style={{minWidth:0}}>
+                      <span style={{color:'var(--text)',fontWeight:600}}>{c.curso}</span>
+                      <span style={{display:'block',fontSize:'10.5px',color:'var(--text3)'}}>{c.profesora}</span>
+                    </span>
+                    <span style={{color:'var(--text3)',whiteSpace:'nowrap'}}>
+                      {c.bajas} de {c.bajas + c.activos} · <strong style={{color:'var(--text)'}}>{fmtNum(c.tasa * 100)}%</strong>
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {/* Bajas por profesora */}
+              <div style={IND_CARD}>
+                <div style={IND_TITULO}>Bajas por profesora</div>
+                <div style={IND_NOTA}>Mismo cálculo que por curso, agrupado por la profesora a cargo.</div>
+                {profRanking.map(p => (
+                  <div key={p.nombre} style={IND_FILA}>
+                    <span style={{color:'var(--text)',fontWeight:600}}>{p.nombre}</span>
+                    <span style={{color:'var(--text3)',whiteSpace:'nowrap'}}>
+                      {p.bajas} de {p.bajas + p.activos} · <strong style={{color:'var(--text)'}}>{fmtNum(p.tasa * 100)}%</strong>
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {/* Permanencia y valor de vida */}
+              <div style={IND_CARD}>
+                <div style={IND_TITULO}>Permanencia antes de la baja</div>
+                <div style={IND_NOTA}>Meses entre la fecha de alta y la fecha de baja.</div>
+                {permPromedio != null && permMediana != null ? (
+                  <>
+                    <div style={IND_FILA}><span style={{color:'var(--text2)'}}>Promedio</span><strong>{fmtNum(permPromedio)} meses</strong></div>
+                    <div style={IND_FILA}><span style={{color:'var(--text2)'}}>Mediana</span><strong>{fmtNum(permMediana)} meses</strong></div>
+                    <div style={IND_FILA}><span style={{color:'var(--text2)'}}>Bajas en los primeros 3 meses</span><strong>{bajasTempranas} ({Math.round((bajasTempranas / mesesOrd.length) * 100)}%)</strong></div>
+                  </>
+                ) : (
+                  <div style={{fontSize:'12px',color:'var(--text3)'}}>Sin fechas de alta disponibles para este filtro.</div>
+                )}
+                {!ocultarMontos && valorVidaProm != null && (
+                  <div style={IND_FILA}><span style={{color:'var(--text2)'}}>Valor de vida perdido por baja</span><strong>${valorVidaProm.toLocaleString('es-AR', { maximumFractionDigits: 0 })}</strong></div>
+                )}
+                {!ocultarMontos && valorVidaProm != null && (
+                  <div style={{...IND_NOTA, marginTop:'6px', marginBottom:0}}>Cuota mensual × meses de permanencia, promedio de las bajas con cuota cargada.</div>
+                )}
+              </div>
+
+              {/* Motivos recuperables */}
+              <div style={IND_CARD}>
+                <div style={IND_TITULO}>Motivos potencialmente recuperables</div>
+                <div style={{fontSize:'26px',fontWeight:800,color:'var(--text)'}}>{pctEvitables}%</div>
+                <div style={{fontSize:'11.5px',color:'var(--text2)',marginBottom:'8px'}}>{evitables} de {bajasFiltradas.length} bajas</div>
+                <div style={IND_NOTA}>Cuentan como recuperables: inasistencias, problemas de horario, razones económicas y falta de respuesta. Motivos personales, finalización del curso y mudanzas no se cuentan.</div>
+              </div>
+
+              {/* Edad × motivo */}
+              <div style={IND_CARD}>
+                <div style={IND_TITULO}>Motivo principal por edad</div>
+                <div style={IND_NOTA}>Motivo más frecuente en cada rango de edad.</div>
+                {edadMotivo.map(x => (
+                  <div key={x.rango} style={IND_FILA}>
+                    <span style={{color:'var(--text)', fontWeight:600}}>{x.rango} <span style={{color:'var(--text3)', fontWeight:400}}>({x.total})</span></span>
+                    <span style={{color:'var(--text3)', textAlign:'right'}}>{x.topMotivo} · {x.topCant}</span>
+                  </div>
+                ))}
+              </div>
+
+              {/* Recuperación */}
+              <div style={IND_CARD}>
+                <div style={IND_TITULO}>Reactivaciones (histórico)</div>
+                <div style={{fontSize:'26px',fontWeight:800,color:'var(--text)'}}>{pctReactivadas != null ? `${pctReactivadas}%` : '—'}</div>
+                <div style={{fontSize:'11.5px',color:'var(--text2)'}}>{ind.reactivadas} de {ind.bajasTotales} bajas volvieron a la institución</div>
+              </div>
+            </div>
           </div>
         )}
 
@@ -1330,7 +1635,10 @@ export default function Alumnos() {
                     </div>
                   </div>
                   <div style={{flex:1,minWidth:0}}>
-                    <div style={{fontSize:'13px',fontWeight:700,color:'var(--text)'}}>{b.alumno_nombre} {b.alumno_apellido}</div>
+                    <div style={{fontSize:'13px',fontWeight:700,color:'var(--text)',display:'flex',alignItems:'center',gap:'6px',flexWrap:'wrap'}}>
+                      <span>{b.alumno_nombre} {b.alumno_apellido}</span>
+                      <span style={{fontSize:'10.5px',fontWeight:600,color:'var(--text2)',background:'var(--bg)',border:'1px solid var(--border)',borderRadius:'20px',padding:'1px 7px',whiteSpace:'nowrap'}}>{textoEdad(b)}</span>
+                    </div>
                     <div style={{fontSize:'11px',color:'var(--text3)',marginTop:'2px'}}>
                       {b.curso_nombre||'—'} · {b.nivel||'—'}
                       {!ocultarMontos && b.cuota_mensual ? ` · $${b.cuota_mensual.toLocaleString('es-AR')}/mes` : ''}
@@ -1353,6 +1661,12 @@ export default function Alumnos() {
                 </div>
               )
             })}
+          </div>
+        )}
+
+        {!loadingBajas && hayEdadActual && (
+          <div style={{fontSize:'11px',color:'var(--text3)',marginTop:'8px'}}>
+            * Edad actual del alumno: esa baja no tiene guardada la edad del momento en que se dio de baja.
           </div>
         )}
 
