@@ -1060,12 +1060,27 @@ function CursoDetalle({ curso:c, profesoras, alumnos, puedeEditar, puedeEditarPl
     if (store[asistCacheKey]) setAsistencias(store[asistCacheKey])
     if (!clases.length) return
     const sb = createClient()
-    const claseIds = clases.slice(0, 10).map((cl:any) => cl.id)
-    sb.from('asistencia_clases').select('clase_id, alumno_id, estado').in('clase_id', claseIds)
-      .then(({data}) => {
-        if (!data) return
+    // Asistencia de TODAS las clases del curso. PostgREST corta cada respuesta
+    // en 1000 filas, así que se pide por páginas.
+    const cargarAsistenciaCurso = async () => {
+      const filas: any[] = []
+      const PAGINA = 1000
+      for (let desde = 0; ; desde += PAGINA) {
+        const { data, error } = await sb.from('asistencia_clases')
+          .select('clase_id, alumno_id, estado, clases!inner(curso_id)')
+          .eq('clases.curso_id', c.id)
+          .order('clase_id').order('alumno_id')
+          .range(desde, desde + PAGINA - 1)
+        if (error) throw error
+        filas.push(...(data ?? []))
+        if (!data || data.length < PAGINA) break
+      }
+      return filas
+    }
+    cargarAsistenciaCurso()
+      .then((filas: any[]) => {
         const map: Record<string,Record<string,string>> = {}
-        data.forEach((a:any) => { if (!map[a.clase_id]) map[a.clase_id]={}; map[a.clase_id][a.alumno_id]=a.estado })
+        filas.forEach((a:any) => { if (!map[a.clase_id]) map[a.clase_id]={}; map[a.clase_id][a.alumno_id]=a.estado })
         // Solo actualizar si el cache no fue modificado en los últimos 5 segundos
         // (evita pisar cambios optimistas del toggleAsist)
         const tsCache = storeTs[asistCacheKey] || 0
@@ -1076,7 +1091,8 @@ function CursoDetalle({ curso:c, profesoras, alumnos, puedeEditar, puedeEditarPl
           setAsistencias(map)
         }
       })
-  }, [clases.length])
+      .catch((e: any) => showToast('No se pudo cargar la asistencia: ' + (e?.message || 'Error desconocido'), 'error'))
+  }, [clases.length, c.id])
 
   const guardarClase = async () => {
     if (!nuevaClase.fecha) return showToast('La fecha es obligatoria', 'warning')
